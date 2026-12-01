@@ -1429,6 +1429,161 @@ def placement_region_box(placement: str, frame: dict | None, regions: dict, mini
     return (None, None, float(span[0]), float(span[1]))
 
 
+def refine_torso_vertical_by_texture(
+    target: bpy.types.Object,
+    bvh: BVHTree,
+    placement: str,
+    garment_base_path: Path | None,
+    box_min_x: float,
+    box_max_x: float,
+    region_min_y: float,
+    region_max_y: float,
+) -> tuple[float, float] | None:
+    """用 2D 白胚底图与 3D 衣身正面贴图的纵向色彩/纹理互相关，自动补偿 2D 平面版型与 3D 人台比例差异（如胸口色带高度差）。"""
+    if placement not in {"front", "back"} or garment_base_path is None or not garment_base_path.is_file():
+        return None
+    region_h = float(region_max_y) - float(region_min_y)
+    region_w = float(box_max_x) - float(box_min_x)
+    if region_h <= 1e-5 or region_w <= 1e-5:
+        return None
+    uv_layers = target.data.uv_layers
+    if not uv_layers or not uv_layers.active:
+        return None
+    img3d = get_base_color_image(target)
+    if img3d is None or int(img3d.size[0]) <= 0 or int(img3d.size[1]) <= 0:
+        return None
+
+    img3d_copy = None
+    img2d = None
+    try:
+        img3d_copy = img3d.copy()
+        img3d_copy.scale(512, 512)
+        w3, h3 = int(img3d_copy.size[0]), int(img3d_copy.size[1])
+        buf3 = np.empty(w3 * h3 * 4, dtype=np.float32)
+        img3d_copy.pixels.foreach_get(buf3)
+        px3 = buf3.reshape((h3, w3, 4))
+
+        img2d = bpy.data.images.load(str(garment_base_path.resolve()), check_existing=False)
+        td2d = blender_image_topdown(img2d)
+        h2, w2, _ = td2d.shape
+        if h2 < 32 or w2 < 32:
+            return None
+        mask2d = td2d[:, :, 3] > 0.08 if (td2d[:, :, 3] < 0.99).any() else (td2d[:, :, :3].min(axis=2) < 0.95)
+        ys2 = np.flatnonzero(mask2d.any(axis=1))
+        if len(ys2) < 16:
+            return None
+        top2, bot2 = int(ys2[0]), int(ys2[-1])
+        if bot2 - top2 < 16:
+            return None
+
+        minimum, maximum = local_bounds(target)
+        size = maximum - minimum
+        is_front = placement == "front"
+        ray_z = float(maximum.z) + float(size.z) * 0.25 if is_front else float(minimum.z) - float(size.z) * 0.25
+        ray_dir = Vector((0.0, 0.0, -1.0 if is_front else 1.0))
+        ray_dist = float(size.z) * 2.0 + 0.2
+        uv_data = uv_layers.active.data
+        polys = target.data.polygons
+
+        n_samples = 80
+        prof3 = np.zeros((n_samples, 4), dtype=np.float32)
+        cx = (float(box_min_x) + float(box_max_x)) * 0.5
+        half_x = region_w * 0.18
+        xs_sample = np.linspace(cx - half_x, cx + half_x, 13)
+        for i in range(n_samples):
+            frac = (i + 0.5) / n_samples
+            y = float(region_max_y) - frac * region_h
+            rgbs = []
+            for xx in xs_sample:
+                loc, norm, fidx, _dist = bvh.ray_cast(Vector((float(xx), y, ray_z)), ray_dir, ray_dist)
+                if loc is None or fidx is None or norm is None:
+                    continue
+                if (norm.z <= 0.1) if is_front else (norm.z >= -0.1):
+                    continue
+                poly = polys[fidx]
+                loops = poly.loop_indices
+                if not loops:
+                    continue
+                u = sum(uv_data[li].uv.x for li in loops) / len(loops)
+                v = sum(uv_data[li].uv.y for li in loops) / len(loops)
+                ix = max(0, min(w3 - 1, int(u * (w3 - 1))))
+                iy = max(0, min(h3 - 1, int(v * (h3 - 1))))
+                rgbs.append(px3[iy, ix, :3])
+            if rgbs:
+                arr = np.asarray(rgbs, dtype=np.float32)
+                prof3[i, :3] = arr.mean(axis=0)
+                prof3[i, 3] = float(arr.std(axis=0).mean())
+
+        prof2 = np.zeros((n_samples, 4), dtype=np.float32)
+        x0, x1 = int(w2 * 0.35), int(w2 * 0.65)
+        for i in range(n_samples):
+            frac = (i + 0.5) / n_samples
+            row = max(0, min(h2 - 1, int(round(top2 + frac * (bot2 - top2)))))
+            strip = td2d[row, x0:x1, :3]
+            prof2[i, :3] = strip.mean(axis=0)
+            prof2[i, 3] = float(strip.std(axis=0).mean())
+
+        # 纯色衣服纵向几乎没有颜色变化时不强行偏移
+        if float(prof2[5:75, :3].std()) < 0.025 or float(prof3[5:75, :3].std()) < 0.025:
+            return None
+
+        f3_grid = (np.arange(n_samples, dtype=np.float32) + 0.5) / n_samples
+
+        def eval_corr(scale_y: float, shift_y: float) -> float:
+            f2_q = (f3_grid - shift_y) / scale_y
+            valid = (f2_q >= 0.02) & (f2_q <= 0.98) & (f3_grid >= 0.06) & (f3_grid <= 0.92)
+            if int(valid.sum()) < 40:
+                return -1.0
+            idx2 = np.clip(f2_q[valid] * n_samples - 0.5, 0.0, n_samples - 1.0)
+            lo = np.floor(idx2).astype(int)
+            hi = np.minimum(lo + 1, n_samples - 1)
+            t = (idx2 - lo)[:, None]
+            sampled2 = prof2[lo] * (1.0 - t) + prof2[hi] * t
+            a = prof3[valid]
+            am = a - a.mean(axis=0, keepdims=True)
+            bm = sampled2 - sampled2.mean(axis=0, keepdims=True)
+            denom = float(np.sqrt((am * am).sum() * (bm * bm).sum()))
+            return float((am * bm).sum() / denom) if denom > 1e-6 else 0.0
+
+        base_corr = eval_corr(1.0, 0.0)
+        best_corr, best_s, best_d = base_corr, 1.0, 0.0
+        for s_val in np.linspace(0.78, 1.12, 35):
+            for d_val in np.linspace(-0.12, 0.12, 49):
+                c = eval_corr(float(s_val), float(d_val))
+                if c > best_corr:
+                    best_corr, best_s, best_d = c, float(s_val), float(d_val)
+
+        if best_corr < 0.72 or best_corr < base_corr + 0.02:
+            print(
+                "TEXTURE_ALIGN_SKIPPED",
+                {"placement": placement, "base_corr": round(base_corr, 4), "best_corr": round(best_corr, 4)},
+            )
+            return None
+
+        aligned_max_y = float(region_max_y) - best_d * region_h
+        aligned_min_y = float(region_max_y) - (best_d + best_s) * region_h
+        print(
+            "TEXTURE_ALIGN_APPLIED",
+            {
+                "placement": placement,
+                "base_corr": round(base_corr, 4),
+                "best_corr": round(best_corr, 4),
+                "scale_y": round(best_s, 3),
+                "shift_y": round(best_d, 4),
+                "aligned_y": (round(aligned_min_y, 4), round(aligned_max_y, 4)),
+            },
+        )
+        return aligned_min_y, aligned_max_y
+    except Exception as error:  # noqa: BLE001
+        print("TEXTURE_ALIGN_ERROR", str(error))
+        return None
+    finally:
+        if img3d_copy is not None:
+            bpy.data.images.remove(img3d_copy)
+        if img2d is not None:
+            bpy.data.images.remove(img2d)
+
+
 def fit_frame_to_garment(
     target: bpy.types.Object,
     bvh: BVHTree,
@@ -1437,6 +1592,7 @@ def fit_frame_to_garment(
     placement: str,
     region_box,
     garment_regions: dict | None = None,
+    garment_base_path: Path | None = None,
 ) -> tuple[float, float, float, float, float, float] | None:
     """Map the 2D garment silhouette box onto the shirt or shorts region."""
     if region_box is None:
@@ -1499,8 +1655,24 @@ def fit_frame_to_garment(
         center_y = float(pants_bottom) + (float(img_rows[-1]) - image_height / 2.0) * sy
         anchor = "pants_hem"
     else:
+        clip_min_y = float(region_min_y)
+        clip_max_y = float(region_max_y)
+        map_min_y, map_max_y = clip_min_y, clip_max_y
+        if placement in {"front", "back"} and not framed and garment_base_path is not None:
+            refined = refine_torso_vertical_by_texture(
+                target,
+                bvh,
+                placement,
+                garment_base_path,
+                float(box_min_x),
+                float(box_max_x),
+                clip_min_y,
+                clip_max_y,
+            )
+            if refined is not None:
+                map_min_y, map_max_y = refined
         sx = region_w / img_w
-        sy = region_h / img_h
+        sy = (map_max_y - map_min_y) / img_h
         sx = sy = sy if placement in {"front", "back"} else sx
         region_center_x = (float(box_min_x) + float(box_max_x)) / 2.0
         center_y = None
@@ -1510,7 +1682,10 @@ def fit_frame_to_garment(
         return None
     img_cx = (float(img_cols[0]) + float(img_cols[-1]) + 1.0) / 2.0
     img_cy = (float(img_rows[0]) + float(img_rows[-1]) + 1.0) / 2.0
-    region_center_y = (float(region_min_y) + float(region_max_y)) / 2.0
+    if center_y is None:
+        region_center_y = (float(map_min_y) + float(map_max_y)) / 2.0
+    else:
+        region_center_y = (float(region_min_y) + float(region_max_y)) / 2.0
     content_shift_x = (img_cx - image_width / 2.0) * sx
     if placement in {"back", "pants_back"}:
         center_x = region_center_x + content_shift_x
@@ -1597,6 +1772,7 @@ def create_projected_decal(
     garment_regions: dict | None = None,
     placement_frame: dict | None = None,
     bvh: BVHTree | None = None,
+    garment_base_path: Path | None = None,
 ) -> bpy.types.Object:
     minimum, maximum = local_bounds(target)
     size = maximum - minimum
@@ -1621,6 +1797,7 @@ def create_projected_decal(
             placement,
             placement_region_box(placement, placement_frame, garment_regions or {}, minimum, maximum),
             garment_regions,
+            garment_base_path=garment_base_path,
         )
 
     clip_y_min: float | None = None
@@ -2115,6 +2292,7 @@ def main() -> None:
                 garment_regions=garment_regions,
                 placement_frame=parse_placement_frame(frame_text),
                 bvh=region_bvh,
+                garment_base_path=optional_file(garment_base),
             )
             decal_objects.append(decal)
         except PatternSkip as error:
