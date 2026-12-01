@@ -160,7 +160,7 @@ scene.fog = new THREE.Fog('#f1f0eb', 15, 28);
 
 const camera = new THREE.PerspectiveCamera(31, 1, 0.1, 100);
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.5));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 3));
 renderer.setSize(sceneHost.clientWidth, sceneHost.clientHeight, false);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -232,7 +232,7 @@ controls.dampingFactor = 0.07;
 controls.enablePan = false;
 controls.autoRotate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 controls.autoRotateSpeed = 0.78;
-controls.minDistance = 5.5;
+controls.minDistance = 3.2;
 controls.maxDistance = 19;
 controls.minPolarAngle = Math.PI * 0.28;
 controls.maxPolarAngle = Math.PI * 0.63;
@@ -653,8 +653,8 @@ function updateFabric() {
 
 function configureCamera() {
   const isMobile = window.innerWidth <= 760;
-  camera.position.set(0, isMobile ? 2.1 : 2.34, isMobile ? 15 : 11.8);
-  controls.target.set(0, isMobile ? 1.98 : 2.2, 0);
+  camera.position.set(0, isMobile ? 2.15 : 2.34, isMobile ? 13.0 : 11.4);
+  controls.target.set(0, isMobile ? 2.02 : 2.2, 0);
   controls.update();
 }
 
@@ -908,7 +908,7 @@ function loadPreviewBaseModel(config, options = {}) {
     hideLoadingOnReady = true,
   } = options;
   return loadGltfUrl(
-    `/api/model?v=3&url=${encodeURIComponent(config.model)}`,
+    `/api/model?v=4&url=${encodeURIComponent(config.model)}`,
     (event) => {
       if (!event.total) return;
       const percent = Math.round((event.loaded / event.total) * 100);
@@ -1135,7 +1135,7 @@ function normalizeModel(root) {
       } else {
         // 强化布料法线褶皱立体感并抑制塑料反光，保留哑光运动面料质感
         if (material.normalMap && material.normalScale?.set) {
-          material.normalScale.set(1.25, 1.25);
+          material.normalScale.set(1.15, 1.15);
         }
         if ('envMapIntensity' in material) material.envMapIntensity = 0.78;
         if ('roughness' in material) {

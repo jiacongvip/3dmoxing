@@ -63,8 +63,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pattern-mask", action="append", default=[], help="2D 蒙版")
     parser.add_argument("--pattern-materials-only", action="append", default=[], help="1=透明底纯素材，不再扣衣")
     parser.add_argument("--pattern-frame", action="append", default=[], help="标定框 x,y,w,h，相对模型包围盒，y 从顶部往下")
-    parser.add_argument("--optimize-base", action="store_true", help="将白胚 GLB 压缩为高清轻量预览版（分通道缩放贴图 + 高精度 Draco）")
-    parser.add_argument("--max-texture-size", type=int, default=4096, help="轻量白胚颜色主贴图最大边长")
+    parser.add_argument("--optimize-base", action="store_true", help="将白胚 GLB 压缩为轻量预览版（高精度 Draco；默认保留原始贴图无损直通）")
+    parser.add_argument("--max-texture-size", type=int, default=0, help="轻量白胚主贴图最大边长（0=不压缩不缩放，100% 保留原始贴图）")
     parser.add_argument("--decals-only", action="store_true", help="仅导出贴片网格 GLB，不重复导出原白胚")
     parser.add_argument("--draco", action="store_true", help="导出时启用 Draco 网格压缩")
     return parser.parse_args(script_arguments())
@@ -2044,8 +2044,124 @@ def classify_image_channel(image: bpy.types.Image) -> str:
     return "albedo"
 
 
-def optimize_base_model(input_path: Path, output_path: Path, max_texture_size: int = 4096) -> None:
-    """将原始大白胚压缩为高清轻量 GLB（自动摆正朝向 + 分通道高清贴图 + 高精度 Draco 压缩）。"""
+def _extract_glb_chunks(path: Path) -> tuple[dict, bytes]:
+    data = path.read_bytes()
+    if len(data) < 28 or data[:4] != b"glTF":
+        raise ValueError("Not a valid GLB file")
+    json_len, json_type = struct.unpack_from("<I4s", data, 12)
+    if json_type != b"JSON":
+        raise ValueError("Missing JSON chunk")
+    gltf = json.loads(data[20 : 20 + json_len].decode("utf-8"))
+    bin_offset = 20 + json_len
+    if bin_offset + 8 > len(data):
+        return gltf, b""
+    bin_len, bin_type = struct.unpack_from("<I4s", data, bin_offset)
+    if bin_type != b"BIN\x00":
+        return gltf, b""
+    return gltf, data[bin_offset + 8 : bin_offset + 8 + bin_len]
+
+
+def _preserve_original_glb_images(raw_path: Path, out_path: Path) -> int:
+    """确保导出的 GLB 贴图与原白胚逐字节一致，防止 Blender 二次有损重编码或把 JPEG 转成超大 PNG。"""
+    try:
+        raw_gltf, raw_bin = _extract_glb_chunks(raw_path)
+        out_gltf, out_bin = _extract_glb_chunks(out_path)
+    except Exception:
+        return 0
+
+    raw_bvs = raw_gltf.get("bufferViews") or []
+    out_bvs = out_gltf.get("bufferViews") or []
+    raw_imgs = raw_gltf.get("images") or []
+    out_imgs = out_gltf.get("images") or []
+    if not raw_imgs or not out_imgs:
+        return 0
+
+    raw_by_name: dict[str, tuple[bytes, str]] = {}
+    for im in raw_imgs:
+        bv_idx = im.get("bufferView")
+        if bv_idx is None or bv_idx >= len(raw_bvs):
+            continue
+        bv = raw_bvs[bv_idx]
+        off = int(bv.get("byteOffset", 0))
+        length = int(bv.get("byteLength", 0))
+        raw_bytes = raw_bin[off : off + length]
+        name = str(im.get("name") or "").strip()
+        mime = str(im.get("mimeType") or "image/jpeg")
+        if name and raw_bytes:
+            raw_by_name[name] = (raw_bytes, mime)
+
+    replacements: dict[int, tuple[bytes, str, int]] = {}
+    for img_idx, im in enumerate(out_imgs):
+        bv_idx = im.get("bufferView")
+        if bv_idx is None or bv_idx >= len(out_bvs):
+            continue
+        name = str(im.get("name") or "").strip()
+        match = raw_by_name.get(name)
+        if match is None and name:
+            # Blender 重名后缀如 ".001" 时回退匹配原名
+            base_name = name.rsplit(".", 1)[0]
+            match = raw_by_name.get(base_name)
+        if match is None:
+            continue
+        orig_bytes, orig_mime = match
+        bv = out_bvs[bv_idx]
+        off = int(bv.get("byteOffset", 0))
+        length = int(bv.get("byteLength", 0))
+        cur_bytes = out_bin[off : off + length]
+        if cur_bytes != orig_bytes or im.get("mimeType") != orig_mime:
+            replacements[bv_idx] = (orig_bytes, orig_mime, img_idx)
+
+    if not replacements:
+        return 0
+
+    # 重建 4 字节对齐的 BIN 块，仅替换发生变化的贴图 bufferView
+    new_bin = bytearray()
+    for bv_idx, bv in enumerate(out_bvs):
+        pad = (-len(new_bin)) % 4
+        if pad:
+            new_bin.extend(b"\x00" * pad)
+        new_offset = len(new_bin)
+        if bv_idx in replacements:
+            orig_bytes, orig_mime, img_idx = replacements[bv_idx]
+            new_bin.extend(orig_bytes)
+            bv["byteOffset"] = new_offset
+            bv["byteLength"] = len(orig_bytes)
+            out_imgs[img_idx]["mimeType"] = orig_mime
+        else:
+            old_off = int(bv.get("byteOffset", 0))
+            old_len = int(bv.get("byteLength", 0))
+            new_bin.extend(out_bin[old_off : old_off + old_len])
+            bv["byteOffset"] = new_offset
+            bv["byteLength"] = old_len
+
+    bin_pad = (-len(new_bin)) % 4
+    if bin_pad:
+        new_bin.extend(b"\x00" * bin_pad)
+    if out_gltf.get("buffers"):
+        out_gltf["buffers"][0]["byteLength"] = len(new_bin)
+
+    json_bytes = json.dumps(out_gltf, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    json_pad = (-len(json_bytes)) % 4
+    if json_pad:
+        json_bytes += b" " * json_pad
+
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(new_bin)
+    rebuilt = bytearray()
+    rebuilt.extend(struct.pack("<4sII", b"glTF", 2, total_len))
+    rebuilt.extend(struct.pack("<I4s", len(json_bytes), b"JSON"))
+    rebuilt.extend(json_bytes)
+    rebuilt.extend(struct.pack("<I4s", len(new_bin), b"BIN\x00"))
+    rebuilt.extend(new_bin)
+    out_path.write_bytes(rebuilt)
+    return len(replacements)
+
+
+def optimize_base_model(input_path: Path, output_path: Path, max_texture_size: int = 0) -> None:
+    """将原始大白胚压缩为轻量 GLB（自动摆正朝向 + 高精度 Draco 网格压缩）。
+
+    当 max_texture_size <= 0 时（默认）：100% 保留原始贴图分辨率与原始字节，零画质折损，仅压缩网格。
+    当 max_texture_size > 0 时：按通道缩放贴图并用 JPEG q92 导出。
+    """
     reset_scene()
     target = import_model(input_path)
     up_axis = stand_model_up(target)
@@ -2054,42 +2170,57 @@ def optimize_base_model(input_path: Path, output_path: Path, max_texture_size: i
         rotate_meshes_y(yaw_deg)
     # 仅还原 up_axis，保留正面朝 +Z 的朝向修正
     restore_export_up_axis(up_axis)
-    albedo_max = max(1024, min(4096, int(max_texture_size)))
-    normal_max = min(2048, albedo_max)
-    utility_max = 1024
+
+    lossless_textures = int(max_texture_size) <= 0
     scaled_count = 0
-    for image in bpy.data.images:
-        width, height = int(image.size[0]), int(image.size[1])
-        if width <= 0 or height <= 0:
-            continue
-        channel = classify_image_channel(image)
-        max_dim = albedo_max if channel == "albedo" else (normal_max if channel == "normal" else utility_max)
-        longest = max(width, height)
-        if longest > max_dim:
-            ratio = max_dim / float(longest)
-            new_w = max(1, int(round(width * ratio)))
-            new_h = max(1, int(round(height * ratio)))
-            image.scale(new_w, new_h)
-            scaled_count += 1
-            print("BASE_IMG_SCALED", channel, image.name, f"{width}x{height}->{new_w}x{new_h}")
+    if not lossless_textures:
+        albedo_max = max(1024, min(4096, int(max_texture_size)))
+        normal_max = min(4096, albedo_max)
+        utility_max = min(2048, albedo_max)
+        for image in bpy.data.images:
+            width, height = int(image.size[0]), int(image.size[1])
+            if width <= 0 or height <= 0:
+                continue
+            channel = classify_image_channel(image)
+            max_dim = albedo_max if channel == "albedo" else (normal_max if channel == "normal" else utility_max)
+            longest = max(width, height)
+            if longest > max_dim:
+                ratio = max_dim / float(longest)
+                new_w = max(1, int(round(width * ratio)))
+                new_h = max(1, int(round(height * ratio)))
+                image.scale(new_w, new_h)
+                scaled_count += 1
+                print("BASE_IMG_SCALED", channel, image.name, f"{width}x{height}->{new_w}x{new_h}")
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    result = bpy.ops.export_scene.gltf(
-        filepath=str(output_path.resolve()),
-        export_format="GLB",
-        export_yup=True,
-        export_apply=False,
-        export_materials="EXPORT",
-        export_image_format="JPEG",
-        export_image_quality=90,
-        export_draco_mesh_compression_enable=True,
-        export_draco_mesh_compression_level=6,
-        export_draco_position_quantization=12,
-        export_draco_normal_quantization=10,
-        export_draco_texcoord_quantization=12,
-    )
+    export_kwargs = {
+        "filepath": str(output_path.resolve()),
+        "export_format": "GLB",
+        "export_yup": True,
+        "export_apply": False,
+        "export_materials": "EXPORT",
+        "export_image_format": "AUTO" if lossless_textures else "JPEG",
+        "export_draco_mesh_compression_enable": True,
+        "export_draco_mesh_compression_level": 6,
+        "export_draco_position_quantization": 14 if lossless_textures else 12,
+        "export_draco_normal_quantization": 10,
+        "export_draco_texcoord_quantization": 14 if lossless_textures else 12,
+    }
+    if not lossless_textures:
+        export_kwargs["export_image_quality"] = 92
+    result = bpy.ops.export_scene.gltf(**export_kwargs)
     if "FINISHED" not in result:
         raise RuntimeError("Base GLB optimization failed")
-    print("OPTIMIZE_BASE_DONE", {"scaled_images": scaled_count, "output": str(output_path.resolve())})
+    restored_images = _preserve_original_glb_images(input_path, output_path) if lossless_textures else 0
+    print(
+        "OPTIMIZE_BASE_DONE",
+        {
+            "lossless_textures": lossless_textures,
+            "scaled_images": scaled_count,
+            "restored_original_images": restored_images,
+            "output": str(output_path.resolve()),
+        },
+    )
 
 
 def export_decals_only(path: Path, decal_objects: list[bpy.types.Object]) -> None:
