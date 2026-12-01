@@ -1523,16 +1523,23 @@ def refine_torso_vertical_by_texture(
             prof2[i, :3] = strip.mean(axis=0)
             prof2[i, 3] = float(strip.std(axis=0).mean())
 
-        # 纯色衣服纵向几乎没有颜色变化时不强行偏移
-        if float(prof2[5:75, :3].std()) < 0.025 or float(prof3[5:75, :3].std()) < 0.025:
+        # 纯色衣身纵向几乎没有颜色/纹理变化时不强行偏移
+        if (
+            float(prof2[17:70, :3].std()) < 0.015
+            and float(prof2[17:70, 3].std()) < 0.012
+        ) or (
+            float(prof3[17:70, :3].std()) < 0.015
+            and float(prof3[17:70, 3].std()) < 0.012
+        ):
             return None
 
         f3_grid = (np.arange(n_samples, dtype=np.float32) + 0.5) / n_samples
 
         def eval_corr(scale_y: float, shift_y: float) -> float:
             f2_q = (f3_grid - shift_y) / scale_y
-            valid = (f2_q >= 0.02) & (f2_q <= 0.98) & (f3_grid >= 0.06) & (f3_grid <= 0.92)
-            if int(valid.sum()) < 40:
+            # 仅在领口以下衣身主体区域（0.21..0.90）做分通道相关性，避免白领高反差淹没胸口色带/纹理
+            valid = (f2_q >= 0.21) & (f2_q <= 0.90) & (f3_grid >= 0.21) & (f3_grid <= 0.88)
+            if int(valid.sum()) < 30:
                 return -1.0
             idx2 = np.clip(f2_q[valid] * n_samples - 0.5, 0.0, n_samples - 1.0)
             lo = np.floor(idx2).astype(int)
@@ -1540,20 +1547,34 @@ def refine_torso_vertical_by_texture(
             t = (idx2 - lo)[:, None]
             sampled2 = prof2[lo] * (1.0 - t) + prof2[hi] * t
             a = prof3[valid]
-            am = a - a.mean(axis=0, keepdims=True)
-            bm = sampled2 - sampled2.mean(axis=0, keepdims=True)
-            denom = float(np.sqrt((am * am).sum() * (bm * bm).sum()))
-            return float((am * bm).sum() / denom) if denom > 1e-6 else 0.0
+            weighted_sum = 0.0
+            weight_total = 0.0
+            for ch, w_ch in ((0, 1.0), (1, 1.0), (2, 1.0), (3, 2.0)):
+                ca = a[:, ch]
+                cb = sampled2[:, ch]
+                if float(ca.std()) < 0.008 or float(cb.std()) < 0.008:
+                    continue
+                am = ca - float(ca.mean())
+                bm = cb - float(cb.mean())
+                denom = float(np.sqrt(float((am * am).sum()) * float((bm * bm).sum())))
+                if denom <= 1e-6:
+                    continue
+                c = float((am * bm).sum()) / denom
+                if math.isfinite(c):
+                    weighted_sum += c * w_ch
+                    weight_total += w_ch
+            return weighted_sum / weight_total if weight_total > 0.0 else -1.0
 
         base_corr = eval_corr(1.0, 0.0)
-        best_corr, best_s, best_d = base_corr, 1.0, 0.0
-        for s_val in np.linspace(0.78, 1.12, 35):
+        best_score, best_corr, best_s, best_d = base_corr, base_corr, 1.0, 0.0
+        for s_val in np.linspace(0.85, 1.12, 28):
             for d_val in np.linspace(-0.12, 0.12, 49):
                 c = eval_corr(float(s_val), float(d_val))
-                if c > best_corr:
-                    best_corr, best_s, best_d = c, float(s_val), float(d_val)
+                score = c - 0.05 * abs(float(s_val) - 1.0)
+                if score > best_score:
+                    best_score, best_corr, best_s, best_d = score, c, float(s_val), float(d_val)
 
-        if best_corr < 0.72 or best_corr < base_corr + 0.02:
+        if best_corr < 0.56 or best_corr < base_corr + 0.06:
             print(
                 "TEXTURE_ALIGN_SKIPPED",
                 {"placement": placement, "base_corr": round(base_corr, 4), "best_corr": round(best_corr, 4)},
