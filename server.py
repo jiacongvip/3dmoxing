@@ -11,6 +11,8 @@ import math
 import os
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -18,11 +20,12 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, urlopen
 
 
 ROOT = Path(__file__).resolve().parent
@@ -120,21 +123,242 @@ def garment_color(value: object) -> str:
     return color.lower()
 
 
-def download_bytes(url: str, max_bytes: int, label: str) -> bytes:
+def is_valid_glb_bytes(data: bytes) -> bool:
+    if len(data) < 20:
+        return False
+    magic, version, declared_len = struct.unpack_from("<4sII", data, 0)
+    return magic == b"glTF" and version == 2 and declared_len == len(data)
+
+
+def is_valid_glb_file(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        size = path.stat().st_size
+        if size < 20:
+            return False
+        with path.open("rb") as handle:
+            header = handle.read(12)
+        if len(header) < 12:
+            return False
+        magic, version, declared_len = struct.unpack("<4sII", header)
+        return magic == b"glTF" and version == 2 and declared_len == size
+    except OSError:
+        return False
+
+
+def _resolve_host_ips(hostname: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(hostname, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    ips: list[str] = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def _build_ip_pinned_opener(target_host: str, pinned_ip: str):
+    class _PinnedHTTP(HTTPConnection):
+        def connect(self):
+            if self.host == target_host:
+                self.sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+                if self._tunnel_host:
+                    self._tunnel()
+                return
+            super().connect()
+
+    class _PinnedHTTPS(HTTPSConnection):
+        def connect(self):
+            if self.host == target_host:
+                sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+                if self._tunnel_host:
+                    self.sock = sock
+                    self._tunnel()
+                server_hostname = self._tunnel_host if self._tunnel_host else self.host
+                self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+                return
+            super().connect()
+
+    class _HTTPHandler(HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_PinnedHTTP, req)
+
+    class _HTTPSHandler(HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_PinnedHTTPS, req, context=self._context)
+
+    return build_opener(_HTTPHandler(), _HTTPSHandler())
+
+
+def download_bytes(url: str, max_bytes: int, label: str, *, expect_glb: bool = False) -> bytes:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"{label}地址不合法")
-    request = Request(url, headers={"User-Agent": "customdiy-blender"})
-    try:
-        with urlopen(request, timeout=60) as response:
-            data = response.read(max_bytes + 1)
-    except URLError as error:
-        raise ValueError(f"{label}下载失败") from error
-    if not data:
-        raise ValueError(f"{label}为空")
-    if len(data) > max_bytes:
-        raise ValueError(f"{label}超过大小限制")
-    return data
+
+    hostname = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    candidate_ips = _resolve_host_ips(hostname, port) if expect_glb and hostname else []
+
+    buf = bytearray()
+    expected_len: int | None = None
+    last_error: Exception | None = None
+    max_attempts = max(4, min(6, len(candidate_ips) + 2))
+    chunk_size = 256 * 1024
+    req_timeout = 15 if expect_glb else 30
+
+    for attempt in range(max_attempts):
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; customdiy-3d/1.0)",
+            "Connection": "keep-alive",
+        }
+        resuming = bool(buf) and expected_len is not None and len(buf) < expected_len
+        if resuming:
+            headers["Range"] = f"bytes={len(buf)}-"
+        request = Request(url, headers=headers)
+        pinned_ip = candidate_ips[attempt % len(candidate_ips)] if candidate_ips else ""
+        open_fn = _build_ip_pinned_opener(hostname, pinned_ip).open if pinned_ip else urlopen
+
+        attempt_started = time.monotonic()
+        attempt_bytes = 0
+        stalled = False
+
+        try:
+            with open_fn(request, timeout=req_timeout) as response:
+                status = getattr(response, "status", 200)
+                if resuming:
+                    content_range = str(response.headers.get("Content-Range") or "")
+                    if status == 206 and content_range.startswith(f"bytes {len(buf)}-"):
+                        if "/" in content_range:
+                            total_str = content_range.rsplit("/", 1)[-1].strip()
+                            if total_str.isdigit():
+                                total_len = int(total_str)
+                                if total_len > max_bytes:
+                                    raise ValueError(f"{label}超过大小限制")
+                                expected_len = total_len
+                    elif status == 200:
+                        buf.clear()
+                        resuming = False
+                    else:
+                        buf.clear()
+                        expected_len = None
+                        continue
+
+                if not resuming:
+                    cl_header = response.headers.get("Content-Length")
+                    if cl_header and str(cl_header).strip().isdigit():
+                        cl_value = int(str(cl_header).strip())
+                        if cl_value > max_bytes:
+                            raise ValueError(f"{label}超过大小限制")
+                        expected_len = cl_value
+
+                while True:
+                    chunk = response.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    attempt_bytes += len(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(f"{label}超过大小限制")
+                    if expect_glb and len(buf) >= 12 and expected_len is None:
+                        magic, version, declared_len = struct.unpack_from("<4sII", buf, 0)
+                        if magic == b"glTF" and version == 2 and declared_len >= 20:
+                            if declared_len > max_bytes:
+                                raise ValueError(f"{label}超过大小限制")
+                            expected_len = declared_len
+                    # 若当前 CDN 节点明显限速/卡顿，且还有其它 IP 未试过，提前切节点并断点续传
+                    if (
+                        expect_glb
+                        and len(candidate_ips) > 1
+                        and attempt + 1 < len(candidate_ips)
+                        and expected_len is not None
+                        and len(buf) < expected_len
+                    ):
+                        elapsed = time.monotonic() - attempt_started
+                        if elapsed >= 4.0 and (attempt_bytes / elapsed) < 512 * 1024:
+                            print(
+                                f"[download] slow node {pinned_ip} ({attempt_bytes / elapsed / 1024:.0f}KB/s, {len(buf)}/{expected_len}B), failing over",
+                                flush=True,
+                            )
+                            stalled = True
+                            break
+        except ValueError:
+            raise
+        except HTTPError as error:
+            last_error = error
+            if error.code == 416:
+                buf.clear()
+                expected_len = None
+            elif 400 <= error.code < 500 and error.code not in {408, 429}:
+                raise ValueError(f"{label}下载失败 (HTTP {error.code})") from error
+            print(
+                f"[download] HTTP {error.code} attempt {attempt + 1}/{max_attempts} ip={pinned_ip or 'dns'} ({url[:96]}): {error}",
+                flush=True,
+            )
+            if attempt + 1 < max_attempts:
+                time.sleep(0.3 * (attempt + 1))
+            continue
+        except (URLError, HTTPException, TimeoutError, OSError) as error:
+            last_error = error
+            print(
+                f"[download] error attempt {attempt + 1}/{max_attempts} ip={pinned_ip or 'dns'} ({len(buf)}/{expected_len or '?'}B, {url[:96]}): {error}",
+                flush=True,
+            )
+            if attempt + 1 < max_attempts:
+                time.sleep(0.3 * (attempt + 1))
+            continue
+
+        if stalled:
+            continue
+
+        if expected_len is not None and len(buf) < expected_len:
+            print(
+                f"[download] truncated attempt {attempt + 1}/{max_attempts} ip={pinned_ip or 'dns'}: {len(buf)}/{expected_len}B ({url[:96]}), resuming",
+                flush=True,
+            )
+            if attempt + 1 < max_attempts:
+                time.sleep(0.2)
+            continue
+
+        if expected_len is not None and len(buf) != expected_len:
+            print(
+                f"[download] size mismatch attempt {attempt + 1}/{max_attempts}: {len(buf)}!={expected_len}B ({url[:96]}), retrying",
+                flush=True,
+            )
+            buf.clear()
+            expected_len = None
+            if attempt + 1 < max_attempts:
+                time.sleep(0.2)
+            continue
+
+        data = bytes(buf)
+        if not data:
+            last_error = ValueError(f"{label}为空")
+            if attempt + 1 < max_attempts:
+                time.sleep(0.2)
+            continue
+
+        if expect_glb and not is_valid_glb_bytes(data):
+            print(
+                f"[download] invalid GLB attempt {attempt + 1}/{max_attempts}: len={len(data)} head={data[:12]!r} ({url[:96]})",
+                flush=True,
+            )
+            buf.clear()
+            expected_len = None
+            last_error = ValueError(f"{label}不是有效的 GLB 文件或文件已损坏")
+            if attempt + 1 < max_attempts:
+                time.sleep(0.3)
+            continue
+
+        return data
+
+    if isinstance(last_error, ValueError):
+        raise last_error
+    if expected_len is not None and len(buf) != expected_len:
+        raise ValueError(f"{label}下载不完整({len(buf)}/{expected_len})")
+    raise ValueError(f"{label}下载失败") from last_error
 
 
 def blender_command(args: list[str]) -> list[str]:
@@ -154,18 +378,24 @@ def cached_model_path(url: str) -> Path:
     folder = CACHE_ROOT / digest
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / "model.glb"
-    if target.is_file() and target.stat().st_size > 64:
+    if is_valid_glb_file(target):
         return target
     lock = get_model_lock(digest)
     with lock:
-        if target.is_file() and target.stat().st_size > 64:
+        if is_valid_glb_file(target):
             return target
-        atomic_write_bytes(target, download_bytes(url, MAX_MODEL_BYTES, "底模"))
+        if target.exists():
+            print(f"[cache] discarding corrupted raw model ({digest[:12]}, {target.stat().st_size}B)", flush=True)
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        atomic_write_bytes(target, download_bytes(url, MAX_MODEL_BYTES, "底模", expect_glb=True))
     return target
 
 
 def cached_lite_model_path(url: str) -> tuple[Path, str]:
-    """返回轻量压缩版白胚（1536px JPEG + Draco）；若原模型已足够小或压缩失败则回退原文件。"""
+    """返回轻量压缩版白胚（按通道贴图缩放 + Draco）；若原模型已足够小或压缩失败则回退原文件。"""
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
     raw_path = cached_model_path(url)
     raw_size = raw_path.stat().st_size
@@ -173,12 +403,12 @@ def cached_lite_model_path(url: str) -> tuple[Path, str]:
         return raw_path, f"/output/cache/{digest}/model.glb"
 
     lite_path = raw_path.parent / LITE_MODEL_FILENAME
-    if lite_path.is_file() and lite_path.stat().st_size > 64:
+    if is_valid_glb_file(lite_path):
         return lite_path, f"/output/cache/{digest}/{LITE_MODEL_FILENAME}"
 
     lock = get_model_lock(digest)
     with lock:
-        if lite_path.is_file() and lite_path.stat().st_size > 64:
+        if is_valid_glb_file(lite_path):
             return lite_path, f"/output/cache/{digest}/{LITE_MODEL_FILENAME}"
         tmp_path = raw_path.parent / f".{LITE_MODEL_FILENAME}.{uuid.uuid4().hex}.tmp.glb"
         try:
@@ -203,7 +433,7 @@ def cached_lite_model_path(url: str) -> tuple[Path, str]:
                     timeout=180,
                     check=False,
                 )
-            if result.returncode == 0 and tmp_path.is_file():
+            if result.returncode == 0 and is_valid_glb_file(tmp_path):
                 lite_size = tmp_path.stat().st_size
                 if 64 < lite_size < raw_size:
                     tmp_path.replace(lite_path)
@@ -277,7 +507,7 @@ def cached_result_path(cache_key: str, *, decals_only: bool = False) -> Path | N
         return None
     filename = "decals.glb" if decals_only else "model.glb"
     target = RESULT_CACHE_ROOT / cache_key / filename
-    if target.is_file() and target.stat().st_size > 64:
+    if is_valid_glb_file(target):
         return target
     return None
 
