@@ -1318,6 +1318,89 @@ def detect_shirt_hem(
     return waist_y, "waist"
 
 
+def detect_pants_bottom_color(
+    bvh: BVHTree,
+    target: bpy.types.Object | None,
+    minimum: Vector,
+    size: Vector,
+    hits: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    hem_row: int,
+    crotch: int,
+    search_end: int,
+) -> int | None:
+    """按正立面裤腿颜色突变定位短裤真实裤脚（应对露大腿或撞色球袜模型）。"""
+    if target is None or target.type != "MESH":
+        return None
+    uv_layers = target.data.uv_layers
+    if not uv_layers or not uv_layers.active:
+        return None
+    img = get_base_color_image(target)
+    if img is None or int(img.size[0]) <= 0 or int(img.size[1]) <= 0:
+        return None
+    rows_n = hits.shape[0]
+    if search_end <= crotch + 4:
+        return None
+
+    img_copy = None
+    try:
+        img_copy = img.copy()
+        img_copy.scale(512, 512)
+        w3, h3 = int(img_copy.size[0]), int(img_copy.size[1])
+        buf3 = np.empty(w3 * h3 * 4, dtype=np.float32)
+        img_copy.pixels.foreach_get(buf3)
+        px3 = buf3.reshape((h3, w3, 4))
+
+        uv_data = uv_layers.active.data
+        polys = target.data.polygons
+        ray_z = float(minimum.z + size.z) + float(size.z) * 0.25
+        ray_dir = Vector((0.0, 0.0, -1.0))
+        ray_dist = float(size.z) * 2.0 + 0.2
+
+        def row_rgb(r: int):
+            y = float(ys[r])
+            hc = np.flatnonzero(hits[r])
+            if len(hc) < 4:
+                return None
+            sample_cols = hc[np.linspace(1, len(hc) - 2, min(12, len(hc))).astype(int)]
+            rgbs = []
+            for c in sample_cols:
+                loc, norm, fidx, _ = bvh.ray_cast(Vector((float(xs[c]), y, ray_z)), ray_dir, ray_dist)
+                if loc is None or fidx is None or norm is None or norm.z <= 0.15:
+                    continue
+                loops = polys[fidx].loop_indices
+                if not loops:
+                    continue
+                u = sum(uv_data[li].uv.x for li in loops) / len(loops)
+                v = sum(uv_data[li].uv.y for li in loops) / len(loops)
+                ix = max(0, min(w3 - 1, int(u * (w3 - 1))))
+                iy = max(0, min(h3 - 1, int(v * (h3 - 1))))
+                rgbs.append(px3[iy, ix, :3])
+            return np.median(rgbs, axis=0) if len(rgbs) >= 3 else None
+
+        ref_start = min(crotch, max(0, hem_row + 3))
+        ref_end = min(rows_n, crotch + 2)
+        ref_rgbs = [rc for r in range(ref_start, ref_end, 2) if (rc := row_rgb(r)) is not None]
+        if not ref_rgbs:
+            return None
+        ref_c = np.median(ref_rgbs, axis=0)
+
+        diffs: dict[int, float] = {}
+        for r in range(crotch, search_end):
+            rc = row_rgb(r)
+            diffs[r] = float(np.linalg.norm(rc - ref_c)) if rc is not None else 0.0
+        for r in range(crotch + 2, search_end - 3):
+            if diffs[r] >= 0.16 and diffs[r + 1] >= 0.16 and diffs[r + 2] >= 0.16:
+                return r
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if img_copy is not None:
+            bpy.data.images.remove(img_copy)
+
+
 def detect_garment_regions(
     bvh: BVHTree,
     minimum: Vector,
@@ -1332,7 +1415,9 @@ def detect_garment_regions(
         return {}
     rows = hits.shape[0]
     mid = hits.shape[1] // 2
-    widths = _row_widths(hits, float(size.x) / hits.shape[1])
+    col_w = float(size.x) / hits.shape[1]
+    widths = _row_widths(hits, col_w)
+    filled_widths = hits.sum(axis=1).astype(np.float32) * col_w
     crotch = None
     for row in range(rows - 1, -1, -1):
         row_hits = hits[row]
@@ -1342,19 +1427,24 @@ def detect_garment_regions(
             break
     if crotch is None:
         return {}
-    leg_row = crotch
-    leg_ref = float(widths[crotch])
-    for row in range(crotch + 1, rows):
-        if widths[row] < leg_ref * 0.78:
-            leg_row = row
+    search_end = min(rows - 4, crotch + int(rows * 0.24))
+    peak_leg_w = float(filled_widths[crotch])
+    geom_leg_row: int | None = None
+    for row in range(crotch + 1, search_end):
+        w_val = float(filled_widths[row])
+        if w_val > peak_leg_w:
+            peak_leg_w = w_val
+        elif w_val < peak_leg_w * 0.80:
+            geom_leg_row = row
             break
+    init_leg_row = geom_leg_row if geom_leg_row is not None else crotch
     top_limit = max(0, crotch - int(rows * 0.25))
     waist = top_limit + int(np.argmin(widths[top_limit:crotch])) if crotch > top_limit else crotch
     first = int(occupied[0])
     top_y = float(ys[first])
     waist_y = float(ys[waist])
     crotch_y = float(ys[crotch])
-    leg_hem_y = float(ys[leg_row])
+    leg_hem_y = float(ys[init_leg_row])
     shirt_hem, method = detect_shirt_hem(
         bvh,
         target,
@@ -1369,10 +1459,36 @@ def detect_garment_regions(
         leg_hem_y,
         shirt_mask,
     )
+    hem_row = _nearest_row(ys, float(shirt_hem))
+    color_leg_row = detect_pants_bottom_color(
+        bvh,
+        target,
+        minimum,
+        size,
+        hits,
+        ys,
+        xs,
+        hem_row,
+        crotch,
+        search_end,
+    )
+    if geom_leg_row is not None and color_leg_row is not None:
+        if abs(geom_leg_row - color_leg_row) <= 8:
+            final_leg_row, pants_method = geom_leg_row, "geom+color"
+        else:
+            final_leg_row, pants_method = color_leg_row, "color"
+    elif geom_leg_row is not None:
+        final_leg_row, pants_method = geom_leg_row, "geom"
+    elif color_leg_row is not None:
+        final_leg_row, pants_method = color_leg_row, "color"
+    else:
+        final_leg_row, pants_method = crotch, "crotch"
+    leg_hem_y = float(ys[final_leg_row])
     return {
         "top": (float(shirt_hem), top_y),
         "pants": (leg_hem_y, float(shirt_hem)),
         "pants_bottom": leg_hem_y,
+        "pants_bottom_method": pants_method,
         "hem": float(shirt_hem),
         "hem_method": method,
     }
@@ -1654,21 +1770,30 @@ def fit_frame_to_garment(
     pants_bottom = regions.get("pants_bottom")
     anchor = "region"
     if placement in {"pants", "pants_back"} and not framed and hem_y is not None and pants_bottom is not None:
-        measure_row = _nearest_row(ys, float(hem_y) - 0.02)
-        measure_cols = np.flatnonzero(hits[measure_row])
-        if len(measure_cols) < 2:
-            band = [index for index in region_rows if len(np.flatnonzero(hits[index])) >= 2]
-            if not band:
-                return None
+        band = [index for index in region_rows if len(np.flatnonzero(hits[index])) >= 2]
+        if band:
             measure_row = max(
                 band,
                 key=lambda index: float(xs[np.flatnonzero(hits[index])[-1]] - xs[np.flatnonzero(hits[index])[0]]),
             )
             measure_cols = np.flatnonzero(hits[measure_row])
+        else:
+            measure_row = _nearest_row(ys, float(hem_y) - 0.02)
+            measure_cols = np.flatnonzero(hits[measure_row])
+        if len(measure_cols) < 2:
+            return None
         width_3d = float(xs[measure_cols[-1]] - xs[measure_cols[0]])
         if width_3d <= 0 or img_w <= 0:
             return None
-        sx = sy = width_3d / img_w
+        scale_w = width_3d / img_w
+        vis_h = float(hem_y) - float(pants_bottom)
+        if vis_h > 1e-4 and img_h > 0:
+            # 3D 球衣下摆会遮住短裤腰头约 15%，按真实可见裤高换算纵向比例，横向贴近最宽裤脚且不拉扁图案。
+            scale_h = (vis_h / 0.85) / img_h
+            sy = min(scale_w, scale_h)
+            sx = min(scale_w, sy * 1.12)
+        else:
+            sx = sy = scale_w
         region_center_x = float(xs[measure_cols[0]] + xs[measure_cols[-1]]) / 2.0
         region_min_y = float(pants_bottom) - float(size.y) * 0.01
         region_max_y = float(hem_y)
